@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "上下文余量",
-    "description": "在输入框左侧常驻一行上下文余量，按自动压缩阈值换算，分档变色并在临界时用一句人话提醒开新会话。"
+    "description": "在输入框左侧常驻一行上下文余量，按自动压缩阈值换算，分档变色并在临界时用一句人话提醒开新会话；鼠标悬停还会显示 token 节流在本会话折叠/去重了多少。"
   },
   "meter.line": "{head} · {toCompact} · {toLimit}",
   "meter.toCompact": "距压缩 {value}",
@@ -17,5 +17,11 @@
   "hint.leave": "该到分别的时候了——开个新会话，我还认得你。",
   "hint.last": "再不走，前面说过的话我就要忘了。",
   "unit.value": "{value}万",
-  "unit.under": "不足1万"
+  "unit.under": "不足1万",
+  "thrift.line": "本会话：{parts}",
+  "thrift.line.partial": "本会话（仅已加载部分）：{parts}",
+  "thrift.trim": "折叠 {count} 次",
+  "thrift.dedupe": "去重 {count} 次",
+  "thrift.saved": "省 {size} 字符",
+  "thrift.sep": " · "
 }

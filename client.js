@@ -69,6 +69,12 @@ window.__ModuleLoader__.load({
       'hint.last': '再不走，前面说过的话我就要忘了。',
       'unit.value': '{value}万',
       'unit.under': '不足1万',
+      'thrift.line': '本会话：{parts}',
+      'thrift.line.partial': '本会话（仅已加载部分）：{parts}',
+      'thrift.trim': '折叠 {count} 次',
+      'thrift.dedupe': '去重 {count} 次',
+      'thrift.saved': '省 {size} 字符',
+      'thrift.sep': ' · ',
     };
 
     /** English dictionary, checked complete against the zh key set. */
@@ -88,6 +94,12 @@ window.__ModuleLoader__.load({
       'hint.last': 'Leave now, or I will start forgetting what we said.',
       'unit.value': '{value}k',
       'unit.under': '<1k',
+      'thrift.line': 'Session: {parts}',
+      'thrift.line.partial': 'Session (loaded part only): {parts}',
+      'thrift.trim': '{count} folded',
+      'thrift.dedupe': '{count} deduped',
+      'thrift.saved': '{size} saved',
+      'thrift.sep': ' · ',
     };
 
     /**
@@ -303,6 +315,160 @@ window.__ModuleLoader__.load({
       return translate('unit.value', { value: Math.floor(tokens / scale) });
     }
 
+    /* ------------------------------------------------------------------ *
+     * token-thrift cross-reading.
+     *
+     * token-thrift folds oversized results at tool time and leaves a notice
+     * that states the exact size of the text it replaced. Re-reading those
+     * notices is how a pure UI bundle can answer "did it save me anything",
+     * without a second host plugin, a new dependency, or an extra model call.
+     * The number is derived from the notice, never estimated: if a notice does
+     * not parse, it contributes nothing, and any failure hides the line.
+     * ------------------------------------------------------------------ */
+
+    /** A trimmed result's notice: `本次内容的原文 N 字符：<locator>`. */
+    const THRIFT_TRIM_ORIGINAL = /本次内容的原文 (\d+) 字符/;
+    /** A trimmed result whose head the tool had already cut: `本次只收到 N 字符…`. */
+    const THRIFT_TRIM_TRUNCATED = /本次只收到 (\d+) 字符；真正完整的输出在 /;
+    /** A deduped result's notice: `…完全相同（N 字符），未重复展开`. */
+    const THRIFT_DEDUPE_ORIGINAL = /调用返回的内容完全相同（(\d+) 字符）/;
+    /** sessionId -> incremental scan over that Session's committed events. */
+    const thriftScans = new Map();
+
+    /** The Session's committed event snapshot, from the first source carrying entries. */
+    function snapshotOf(session) {
+      const sources = [session && session.eventSource, session && session.events];
+      for (const source of sources) {
+        if (source === undefined || source === null || typeof source.getSnapshot !== 'function') continue;
+        let snapshot;
+        try {
+          snapshot = source.getSnapshot();
+        } catch (error) {
+          continue;
+        }
+        if (snapshot && Array.isArray(snapshot.entries)) return snapshot;
+      }
+      return undefined;
+    }
+
+    /** The Session's committed event entries. */
+    function committedEntries(session) {
+      const snapshot = snapshotOf(session);
+      return snapshot === undefined ? undefined : snapshot.entries;
+    }
+
+    /** Text carried by one `tool/result` event, or '' for any other shape. */
+    function toolResultText(event) {
+      if (event === null || typeof event !== 'object' || event.type !== 'tool/result') return '';
+      const content = event.data && event.data.message ? event.data.message.content : undefined;
+      if (!Array.isArray(content)) return '';
+      let text = '';
+      for (const block of content) {
+        if (block !== null && typeof block === 'object' && typeof block.text === 'string') text += block.text;
+      }
+      return text;
+    }
+
+    /** Sequence number of one committed entry, or undefined when it carries none. */
+    function entrySeq(entry) {
+      const event = entry !== null && typeof entry === 'object' && entry.event !== undefined ? entry.event : entry;
+      return event !== null && typeof event === 'object' && typeof event.seq === 'number' ? event.seq : undefined;
+    }
+
+    /**
+     * Fold/dedupe counters for one Session, scanned incrementally so a long
+     * Session costs one pass per committed event, not one pass per render.
+     *
+     * The event window is replaced and grown at the *front* while history pages
+     * in (`prepend`), so a positional cursor alone would silently skip the older
+     * entries and count only the tail. The cursor is therefore validated by the
+     * seq of the last scanned entry and the whole list is refolded whenever that
+     * entry moved.
+     * @param ctx - Client root context.
+     * @param sessionId - Session rendered by the composer.
+     * @returns `{ trims, dedupes, saved, partial }`, or null when nothing was folded.
+     */
+    function readThriftStats(ctx, sessionId) {
+      if (typeof sessionId !== 'string' || sessionId === '') return null;
+      let session;
+      try {
+        const binding = ctx.sessions.binding(sessionId);
+        session = binding && binding.session;
+      } catch (error) {
+        return null;
+      }
+      if (session === undefined || session === null) return null;
+      const entries = committedEntries(session);
+      if (entries === undefined) return null;
+
+      let scan = thriftScans.get(sessionId);
+      const anchored = scan !== undefined
+        && scan.scanned > 0
+        && scan.scanned <= entries.length
+        && entrySeq(entries[scan.scanned - 1]) === scan.lastSeq;
+      if (scan === undefined || !anchored) scan = { scanned: 0, lastSeq: undefined, trims: 0, dedupes: 0, saved: 0 };
+      for (let index = scan.scanned; index < entries.length; index += 1) {
+        const entry = entries[index];
+        const event = entry !== null && typeof entry === 'object' && entry.event !== undefined ? entry.event : entry;
+        const text = toolResultText(event);
+        if (text === '') continue;
+        const dedupe = THRIFT_DEDUPE_ORIGINAL.exec(text);
+        if (dedupe !== null) {
+          scan.dedupes += 1;
+          scan.saved += Math.max(0, Number(dedupe[1]) - text.length);
+          continue;
+        }
+        const trimmed = THRIFT_TRIM_ORIGINAL.exec(text);
+        if (trimmed !== null) {
+          scan.trims += 1;
+          scan.saved += Math.max(0, Number(trimmed[1]) - text.length);
+          continue;
+        }
+        const truncated = THRIFT_TRIM_TRUNCATED.exec(text);
+        if (truncated !== null) {
+          scan.trims += 1;
+          scan.saved += Math.max(0, Number(truncated[1]) - text.length);
+        }
+      }
+      scan.scanned = entries.length;
+      scan.lastSeq = entries.length === 0 ? undefined : entrySeq(entries[entries.length - 1]);
+      thriftScans.set(sessionId, scan);
+      if (scan.trims + scan.dedupes === 0) return null;
+      // `hasMore` means older history is still unloaded: the counters cover what the
+      // page holds, and the line says so instead of presenting a partial sum as total.
+      const snapshot = snapshotOf(session);
+      return { trims: scan.trims, dedupes: scan.dedupes, saved: scan.saved, partial: snapshot !== undefined && snapshot.hasMore === true };
+    }
+
+    /** Character counts as the locale writes them: 万 for Chinese, k for English. */
+    function formatChars(chars, language) {
+      const chinese = String(language).toLowerCase().startsWith('zh');
+      if (chinese) {
+        if (chars < 10000) return String(chars);
+        return String(Math.round(chars / 1000) / 10) + '万';
+      }
+      if (chars < 1000) return String(chars);
+      return String(Math.round(chars / 100) / 10) + 'k';
+    }
+
+    /** One hover sentence for the counters, or '' when there is nothing to say. */
+    function thriftLine(stats, translate, language) {
+      const parts = [];
+      // Both counts are always shown while the line exists: a missing "去重 0 次"
+      // reads as "the feature is absent" instead of "nothing was deduped yet".
+      for (const [key, value] of [['thrift.trim', stats.trims], ['thrift.dedupe', stats.dedupes]]) {
+        const text = translate(key, { count: value });
+        if (text !== '') parts.push(text);
+      }
+      if (stats.saved > 0) {
+        const text = translate('thrift.saved', { size: formatChars(stats.saved, language) });
+        if (text !== '') parts.push(text);
+      }
+      if (parts.length === 0) return '';
+      const key = stats.partial === true ? 'thrift.line.partial' : 'thrift.line';
+      return translate(key, { parts: parts.join(translate('thrift.sep')) });
+    }
+
     /**
      * Keep watching one Session: the pressure projection drives the value, the
      * locale service re-renders a switched language. A Session that is not bound
@@ -311,8 +477,7 @@ window.__ModuleLoader__.load({
      * @param sessionId - Session rendered by the composer.
      * @param listener - invalidation callback.
      * @returns disposer of the timer and both subscriptions.
-     */
-    function watchSession(ctx, sessionId, listener) {
+     */    function watchSession(ctx, sessionId, listener) {
       if (typeof sessionId !== 'string' || sessionId === '') return () => {};
       let stopPressure;
       let attempt = 0;
@@ -361,7 +526,7 @@ window.__ModuleLoader__.load({
      * carries exactly one sentence — the numbers already sit in the line.
      * @param props - injected session seat plus the slot's locale seat.
      */
-    function ContextMeter({ sessionId, meterId, read, watch, language, t }) {
+    function ContextMeter({ sessionId, meterId, read, watch, language, t, thrift }) {
       const [, bump] = React.useState(0);
       // Two delivery paths, one truth: a session-scope slot gets `sessionId` as a
       // prop, and `inject(sessionId)` gets the same value at registration time.
@@ -404,14 +569,28 @@ window.__ModuleLoader__.load({
       });
       if (head === '' || label === '') return null;
 
+      // Second hover line: what token-thrift actually folded in this Session. It is
+      // derived from the plugin's own notices, so an unreadable counter simply does
+      // not appear — the reading itself never depends on it.
+      let counters = null;
+      if (typeof thrift === 'function') {
+        try {
+          counters = thrift(id);
+        } catch (error) {
+          counters = null;
+        }
+      }
+      const thriftText = counters === null || counters === undefined ? '' : thriftLine(counters, translate, active);
+      const title = thriftText === '' ? hint : hint + '\n' + thriftText;
+
       return h(
         'span',
         {
           className: 'dsh-context-meter',
           'data-context-meter': reading.band,
           'data-level': reading.level,
-          title: hint,
-          'aria-label': hint,
+          title,
+          'aria-label': title,
         },
         label,
       );
@@ -448,6 +627,7 @@ window.__ModuleLoader__.load({
           meterId: typeof sessionId === 'string' && sessionId !== '' ? sessionId : undefined,
           read: (id) => readMeter(ctx, id),
           watch: (id, listener) => watchSession(ctx, id, listener),
+          thrift: (id) => readThriftStats(ctx, id),
           language: () => currentLanguage(ctx),
         }),
       }, ContextMeter));

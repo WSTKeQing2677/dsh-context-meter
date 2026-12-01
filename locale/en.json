@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Context remaining",
-    "description": "A permanent context-remaining reading beside the composer, measured against the auto-compaction threshold, colored by band, with one plain sentence when it is time to start a new session."
+    "description": "A permanent context-remaining reading beside the composer, measured against the auto-compaction threshold, colored by band, with one plain sentence when it is time to start a new session. Hovering also shows how much token-thrift has folded in this session."
   },
   "meter.line": "{head} · {toCompact} · {toLimit}",
   "meter.toCompact": "{value} to compact",
@@ -17,5 +17,11 @@
   "hint.leave": "Time to part — start a new session, I will still know you.",
   "hint.last": "Leave now, or I will start forgetting what we said.",
   "unit.value": "{value}k",
-  "unit.under": "<1k"
+  "unit.under": "<1k",
+  "thrift.line": "Session: {parts}",
+  "thrift.line.partial": "Session (loaded part only): {parts}",
+  "thrift.trim": "{count} folded",
+  "thrift.dedupe": "{count} deduped",
+  "thrift.saved": "{size} saved",
+  "thrift.sep": " · "
 }
